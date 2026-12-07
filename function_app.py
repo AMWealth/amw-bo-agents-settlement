@@ -868,6 +868,22 @@ def detect_template_from_mapping(sender: str, mapping_by_sender: Dict[str, Dict[
     return clean_text(row.get("template_code")) or None
 
 
+def skip_instinet_pdf_copy(template_code: Optional[str], filename: str, attachments: List[Dict[str, Any]]) -> bool:
+    """Instinet sends each confirmation twice: the .xlsm and the same document as a PDF.
+    The PDF gives no side / dates / price, and when its reference matched the .xlsm one
+    (26341W06CLB, JE00BN7KB334, 07.12.2026) its NEEDS_REVIEW row overwrote the PARSED
+    .xlsm row, so the deal never reached Trade Match Section A (S.Seenuvasan 07.12.2026).
+    The PDF is skipped when the e-mail also carries an Excel file."""
+    if template_code not in {"INSTINET_PDF", "INSTINET_XLSM"}:
+        return False
+    if not (filename or "").lower().endswith(".pdf"):
+        return False
+    return any(
+        (a.get("name") or "").lower().endswith((".xlsm", ".xlsx", ".xls"))
+        for a in attachments
+    )
+
+
 def trade_dedup_key(trade: Dict[str, Any]) -> str:
     return "|".join([
         clean_text(str(trade.get("internet_message_id") or "")),
@@ -1179,11 +1195,26 @@ def upsert_settlement_trade(conn, trade: Dict[str, Any]) -> int:
                 trade_date_original_text = excluded.trade_date_original_text,
                 value_date_original_text = excluded.value_date_original_text,
                 our_ssi = COALESCE(excluded.our_ssi, settlement_trades.our_ssi)
+            -- a worse parse (NEEDS_REVIEW / FAILED) never overwrites a PARSED row of the same
+            -- e-mail and reference (Instinet PDF over .xlsm, 07.12.2026)
+            where settlement_trades.validation_status is distinct from 'PARSED'
+               or excluded.validation_status = 'PARSED'
             returning id
             """,
             trade,
         )
         row = cur.fetchone()
+        if row is None:
+            # the update was refused by the WHERE above: keep the PARSED row as it is
+            cur.execute(
+                """select id from back_office_auto.settlement_trades
+                    where internet_message_id = %(internet_message_id)s
+                      and counterparty_reference = %(counterparty_reference)s""",
+                trade,
+            )
+            row = cur.fetchone()
+            logging.info("Kept PARSED settlement_trades #%s: not overwritten by %s (%s)",
+                         row[0], trade.get("source_file"), trade.get("validation_status"))
     conn.commit()
     return row[0]
 
@@ -5845,6 +5876,13 @@ def process_message_for_debug(
                 })
                 continue
 
+            if skip_instinet_pdf_copy(template_code, filename, attachments):
+                result["attachments_processed"].append({
+                    "file_name": filename,
+                    "status": "SKIPPED_INSTINET_PDF_COPY",
+                })
+                continue
+
             content_bytes_b64 = att.get("contentBytes")
             if content_bytes_b64:
                 file_bytes = base64.b64decode(content_bytes_b64)
@@ -6199,6 +6237,10 @@ def process_message(
         attachment_id = att.get("id")
 
         if not att.get("_from_raw_mime") and odata_type != "#microsoft.graph.fileAttachment":
+            continue
+
+        if skip_instinet_pdf_copy(template_code, filename, attachments):
+            logging.info("Skipping Instinet PDF copy %s: the e-mail has the Excel confirmation", filename)
             continue
 
         content_bytes_b64 = att.get("contentBytes")
